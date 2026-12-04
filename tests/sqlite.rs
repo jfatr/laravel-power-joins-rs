@@ -1,0 +1,146 @@
+//! Every scenario on in-memory SQLite, and the SQL that the joins compile to.
+
+#![allow(missing_docs)]
+
+mod common;
+
+use common::*;
+use laravel::Application;
+use laravel::db::Direction;
+use laravel_power_joins::{JoinClause, PowerJoins};
+
+fn sqlite() -> Application {
+    app("sqlite", "sqlite::memory:")
+}
+
+scenario_tests!(app = sqlite);
+
+/// The SQL that `query` compiles to.
+fn sql<M>(query: &laravel::db::Builder<M>) -> String {
+    query.to_sql().unwrap().text().to_owned()
+}
+
+#[laravel::test(app = sqlite)]
+async fn joins_compile_to_the_php_packages_sql() -> laravel::Result<()> {
+    assert_eq!(
+        sql(&User::query().join_relationship(join::posts().then(join::comments()))),
+        "select * from `users` \
+         inner join `posts` on `posts`.`user_id` = `users`.`id` \
+         inner join `comments` on `comments`.`post_id` = `posts`.`id`"
+    );
+    assert_eq!(
+        sql(&Post::query().left_join_relationship(join::tags())),
+        "select * from `posts` \
+         left join `post_tag` on `post_tag`.`post_id` = `posts`.`id` \
+         left join `tags` on `tags`.`id` = `post_tag`.`tag_id`"
+    );
+    assert_eq!(
+        sql(&Country::query().join_relationship(join::country_posts().intermediate_soft_deletes())),
+        "select * from `countries` \
+         inner join `users` on `users`.`country_id` = `countries`.`id` and `users`.`deleted_at` is null \
+         inner join `posts` on `posts`.`user_id` = `users`.`id`"
+    );
+    // The compiled joins run.
+    let query = Country::query().join_relationship(join::country_posts().then(join::comments()));
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 1, 2]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn polymorphic_joins_bind_the_morph_name() -> laravel::Result<()> {
+    let query = Post::query().join_relationship(join::post_images());
+    let compiled = query.to_sql()?;
+    assert_eq!(
+        compiled.text(),
+        "select * from `posts` inner join `images` on `images`.`imageable_id` = `posts`.`id` \
+         and `images`.`imageable_type` = ?"
+    );
+    assert_eq!(compiled.bindings().len(), 1);
+
+    let query = Image::query().join_relationship(join::imageable_post());
+    assert_eq!(
+        sql(&query),
+        "select * from `images` inner join `posts` on `posts`.`id` = `images`.`imageable_id` \
+         and `images`.`imageable_type` = ?"
+    );
+    assert_eq!(sorted_ids(query).await?, [1, 2]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn aliases_qualify_conditions_and_soft_deletes() -> laravel::Result<()> {
+    let query =
+        User::query().join_relationship(join::posts().alias("p").soft_deletes().on(|join| {
+            let title = join.qualify(Post::title);
+            join.filter(title.eq("Hello"))
+        }));
+    assert_eq!(
+        sql(&query),
+        "select * from `users` inner join `posts` as `p` on `p`.`user_id` = `users`.`id` \
+         and `p`.`title` = ? and `p`.`deleted_at` is null"
+    );
+
+    let query = Category::query().join_relationship_using_alias(join::parent());
+    let text = sql(&query);
+    assert!(
+        text.starts_with("select * from `categories` inner join `categories` as `power_join_"),
+        "{text}"
+    );
+    assert_eq!(sorted_ids(query).await?, [2]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn existence_and_orderings_group_by_the_models_key() -> laravel::Result<()> {
+    assert_eq!(
+        sql(&User::query().power_join_has(join::posts())),
+        "select * from `users` left join `posts` on `posts`.`user_id` = `users`.`id` \
+         group by `users`.`id` having count(`posts`.`id`) >= ?"
+    );
+    assert_eq!(
+        sql(&Post::query().order_by_power_joins_sum(
+            join::comments(),
+            Comment::votes,
+            Direction::Desc
+        )),
+        "select * from `posts` inner join `comments` on `comments`.`post_id` = `posts`.`id` \
+         group by `posts`.`id` order by sum(`comments`.`votes`) desc"
+    );
+    assert_eq!(
+        sql(&Post::query().order_by_power_joins(join::user(), User::name, Direction::Asc)),
+        "select * from `posts` inner join `users` on `users`.`id` = `posts`.`user_id` \
+         order by `users`.`name` asc"
+    );
+    let query = User::query().power_join_has(join::posts());
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn joined_relations_join_once() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::posts().on(JoinClause::left))
+        .join_relationship(join::posts())
+        .order_by_power_joins(join::posts(), Post::title, Direction::Asc);
+    assert_eq!(sql(&query).matches(" join ").count(), 1, "{}", sql(&query));
+
+    // Another alias is another join.
+    let query = User::query()
+        .join_relationship(join::posts())
+        .join_relationship(join::posts().alias("other"));
+    assert_eq!(sql(&query).matches(" join ").count(), 2);
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 1, 2, 3, 4]);
+    Ok(())
+}
+
+/// Outside the application a query can't compile, so a join can't tell whether the query already
+/// holds it: it joins again instead of panicking, and the query runs later in the application.
+#[test]
+fn joins_build_outside_the_application() {
+    let query = User::query()
+        .join_relationship(join::posts())
+        .join_relationship(join::posts().alias("p"))
+        .power_join_has(join::profile())
+        .order_by_power_joins_count(join::posts(), Post::id, Direction::Desc);
+    drop(query);
+}

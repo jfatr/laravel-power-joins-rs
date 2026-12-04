@@ -1,0 +1,836 @@
+//! Models, rows and scenarios shared by the SQLite, PostgreSQL and MySQL tests.
+//!
+//! The schema follows the PHP package's test models: users with profiles and posts, posts with
+//! comments, categories and tags, polymorphic images and tags, and countries that reach posts
+//! through users.
+
+#![allow(dead_code)]
+
+use laravel::Application;
+use laravel::db::{self, Builder, Direction, Values};
+use laravel::model::{Model, model};
+use laravel::time::Timestamp;
+use laravel_power_joins::{
+    Filterable, Intermediate, JoinClause, PowerJoins, PowerRelation, belongs_to, belongs_to_many,
+    has_many, has_many_through, has_one, morph_many, morph_to, morph_to_many, morphed_by_many,
+};
+
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
+#[model]
+pub struct Country {
+    pub id: i64,
+    pub name: String,
+}
+
+#[model]
+pub struct User {
+    pub id: i64,
+    pub country_id: i64,
+    pub name: String,
+    pub deleted_at: Option<Timestamp>,
+}
+
+#[model(table = "user_profiles")]
+pub struct UserProfile {
+    pub id: i64,
+    pub user_id: i64,
+    pub city: String,
+}
+
+#[model]
+pub struct Category {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub title: String,
+}
+
+#[model]
+pub struct Post {
+    pub id: i64,
+    pub user_id: i64,
+    pub category_id: i64,
+    pub title: String,
+    pub published: bool,
+    pub deleted_at: Option<Timestamp>,
+}
+
+#[model]
+pub struct Comment {
+    pub id: i64,
+    pub post_id: i64,
+    pub body: String,
+    pub votes: i64,
+    pub approved: bool,
+    pub deleted_at: Option<Timestamp>,
+}
+
+#[model]
+pub struct Tag {
+    pub id: i64,
+    pub name: String,
+}
+
+#[model]
+pub struct Image {
+    pub id: i64,
+    pub imageable_type: String,
+    pub imageable_id: i64,
+    pub url: String,
+}
+
+/// The joins of the models' relations, as the PHP test models declare them.
+pub mod join {
+    use super::*;
+
+    pub fn user() -> PowerRelation<Post, User> {
+        belongs_to(Post::user_id)
+    }
+
+    pub fn category() -> PowerRelation<Post, Category> {
+        belongs_to(Post::category_id)
+    }
+
+    pub fn parent() -> PowerRelation<Category, Category> {
+        belongs_to(Category::parent_id)
+    }
+
+    pub fn profile() -> PowerRelation<User, UserProfile> {
+        has_one(UserProfile::user_id)
+    }
+
+    pub fn posts() -> PowerRelation<User, Post> {
+        has_many(Post::user_id)
+    }
+
+    pub fn comments() -> PowerRelation<Post, Comment> {
+        has_many(Comment::post_id)
+    }
+
+    /// `hasMany(Comment::class)->where('approved', true)`.
+    pub fn approved_comments() -> PowerRelation<Post, Comment> {
+        has_many(Comment::post_id).constrain(|join| {
+            let approved = join.qualify(Comment::approved);
+            join.filter(approved.eq(true))
+        })
+    }
+
+    pub fn tags() -> PowerRelation<Post, Tag, Intermediate> {
+        belongs_to_many("post_tag", "post_id", "tag_id")
+    }
+
+    pub fn country_posts() -> PowerRelation<Country, Post, Intermediate> {
+        has_many_through::<Country, User, Post, _, _>(User::country_id, Post::user_id)
+    }
+
+    pub fn post_images() -> PowerRelation<Post, Image> {
+        morph_many(Image::imageable_type, Image::imageable_id)
+    }
+
+    pub fn user_images() -> PowerRelation<User, Image> {
+        morph_many(Image::imageable_type, Image::imageable_id)
+    }
+
+    pub fn imageable_post() -> PowerRelation<Image, Post> {
+        morph_to(Image::imageable_type, Image::imageable_id)
+    }
+
+    pub fn user_tags() -> PowerRelation<User, Tag, Intermediate> {
+        morph_to_many("taggables", "taggable", "tag_id")
+    }
+
+    pub fn tagged_users() -> PowerRelation<Tag, User, Intermediate> {
+        morphed_by_many("taggables", "taggable", "tag_id")
+    }
+
+    pub fn tagged_posts() -> PowerRelation<Tag, Post, Intermediate> {
+        morphed_by_many("taggables", "taggable", "tag_id")
+    }
+}
+
+/// The PHP test model's `scopePublished`, for queries and joins alike.
+pub fn published<Q: Filterable<Post>>(query: Q) -> Q {
+    let column = query.qualify(Post::published);
+    query.filter(column.eq(true))
+}
+
+/// An application on the database `url` of `connection`, with the rows of [`seed`].
+pub fn app(connection: &str, url: &str) -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", connection)
+        .with_env("DATABASE_URL", url)
+        .with_migrations(migrations())
+        .refresh_database()
+        .seed(seed)
+        .create()
+}
+
+async fn insert(table: &str, rows: Vec<Values>) -> laravel::Result<()> {
+    db::table(table).insert(rows).await?;
+    Ok(())
+}
+
+/// The rows every scenario reads.
+///
+/// - users 1 Ann and 2 Bob live in country 1, 3 Cid and 4 Dee (soft-deleted) in country 2;
+/// - users 1, 2 and 3 have profiles in Lisbon, Recife and Porto;
+/// - posts 1 and 2 are Ann's, 3 Bob's, 4 Cid's (soft-deleted) and 5 Dee's; only post 2 is a
+///   draft;
+/// - comments: 1 (3 votes) and 2 (5 votes, not approved) on post 1, 3 (10 votes) on post 2,
+///   4 (1 vote, soft-deleted) on post 3, 5 (7 votes) on post 4; post 5 has none;
+/// - post 1 has tag 1 (featured), post 2 tag 1, post 3 tag 2 (featured);
+/// - images 1 and 2 belong to posts 1 and 3, image 3 to user 2;
+/// - user 1 has the polymorphic tag 1, user 3 tag 2, and post 2 tag 1.
+pub async fn seed() -> laravel::Result<()> {
+    let deleted = Timestamp::now();
+    seed_users(deleted).await?;
+    seed_posts(deleted).await?;
+    seed_polymorphic().await
+}
+
+async fn seed_users(deleted: Timestamp) -> laravel::Result<()> {
+    insert(
+        "countries",
+        vec![
+            Values::new().set("id", 1).set("name", "Brazil"),
+            Values::new().set("id", 2).set("name", "Portugal"),
+        ],
+    )
+    .await?;
+    let users = [
+        (1, 1, "Ann", None),
+        (2, 1, "Bob", None),
+        (3, 2, "Cid", None),
+        (4, 2, "Dee", Some(deleted)),
+    ];
+    insert(
+        "users",
+        users
+            .into_iter()
+            .map(|(id, country, name, deleted_at)| {
+                Values::new()
+                    .set("id", id)
+                    .set("country_id", country)
+                    .set("name", name)
+                    .set("deleted_at", deleted_at)
+            })
+            .collect(),
+    )
+    .await?;
+    insert(
+        "user_profiles",
+        [(1, 1, "Lisbon"), (2, 2, "Recife"), (3, 3, "Porto")]
+            .into_iter()
+            .map(|(id, user, city)| {
+                Values::new()
+                    .set("id", id)
+                    .set("user_id", user)
+                    .set("city", city)
+            })
+            .collect(),
+    )
+    .await
+}
+
+async fn seed_posts(deleted: Timestamp) -> laravel::Result<()> {
+    insert(
+        "categories",
+        vec![
+            Values::new()
+                .set("id", 1)
+                .set("parent_id", None::<i64>)
+                .set("title", "News"),
+            Values::new()
+                .set("id", 2)
+                .set("parent_id", Some(1))
+                .set("title", "Tech"),
+        ],
+    )
+    .await?;
+    let posts = [
+        (1, 1, 1, "Hello", true, None),
+        (2, 1, 2, "Rust", false, None),
+        (3, 2, 2, "Joins", true, None),
+        (4, 3, 1, "Deleted", true, Some(deleted)),
+        (5, 4, 1, "Ghost", true, None),
+    ];
+    insert(
+        "posts",
+        posts
+            .into_iter()
+            .map(|(id, user, category, title, published, deleted_at)| {
+                Values::new()
+                    .set("id", id)
+                    .set("user_id", user)
+                    .set("category_id", category)
+                    .set("title", title)
+                    .set("published", published)
+                    .set("deleted_at", deleted_at)
+            })
+            .collect(),
+    )
+    .await?;
+    let comments = [
+        (1, 1, 3, true, None),
+        (2, 1, 5, false, None),
+        (3, 2, 10, true, None),
+        (4, 3, 1, true, Some(deleted)),
+        (5, 4, 7, true, None),
+    ];
+    insert(
+        "comments",
+        comments
+            .into_iter()
+            .map(|(id, post, votes, approved, deleted_at)| {
+                Values::new()
+                    .set("id", id)
+                    .set("post_id", post)
+                    .set("body", format!("Comment {id}"))
+                    .set("votes", votes)
+                    .set("approved", approved)
+                    .set("deleted_at", deleted_at)
+            })
+            .collect(),
+    )
+    .await?;
+    insert(
+        "tags",
+        vec![
+            Values::new().set("id", 1).set("name", "rust"),
+            Values::new().set("id", 2).set("name", "php"),
+        ],
+    )
+    .await?;
+    insert(
+        "post_tag",
+        [(1, 1, true), (2, 1, false), (3, 2, true)]
+            .into_iter()
+            .map(|(post, tag, featured)| {
+                Values::new()
+                    .set("post_id", post)
+                    .set("tag_id", tag)
+                    .set("featured", featured)
+            })
+            .collect(),
+    )
+    .await
+}
+
+async fn seed_polymorphic() -> laravel::Result<()> {
+    insert(
+        "images",
+        [(1, "post", 1), (2, "post", 3), (3, "user", 2)]
+            .into_iter()
+            .map(|(id, kind, owner)| {
+                Values::new()
+                    .set("id", id)
+                    .set("imageable_type", kind)
+                    .set("imageable_id", owner)
+                    .set("url", format!("image-{id}.png"))
+            })
+            .collect(),
+    )
+    .await?;
+    insert(
+        "taggables",
+        [(1, "user", 1), (2, "user", 3), (1, "post", 2)]
+            .into_iter()
+            .map(|(tag, kind, owner)| {
+                Values::new()
+                    .set("tag_id", tag)
+                    .set("taggable_type", kind)
+                    .set("taggable_id", owner)
+            })
+            .collect(),
+    )
+    .await
+}
+
+/// The keys of the models `query` returns, in order.
+pub async fn ids<M: Model<Key = i64>>(query: Builder<M>) -> laravel::Result<Vec<i64>> {
+    let models = query.get().await?;
+    Ok(models.iter().map(|model| *M::META.key.get(model)).collect())
+}
+
+/// The keys of the models `query` returns, sorted, for queries without an ordering.
+pub async fn sorted_ids<M: Model<Key = i64>>(query: Builder<M>) -> laravel::Result<Vec<i64>> {
+    let mut ids = ids(query).await?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+// --- joinRelationship --------------------------------------------------------------------------
+
+pub async fn belongs_to_joins_the_owner() -> laravel::Result<()> {
+    let query = Post::query()
+        .join_relationship(join::user())
+        .filter(db::col("users.name").eq("Ann"));
+    assert_eq!(sorted_ids(query).await?, [1, 2]);
+    Ok(())
+}
+
+pub async fn has_many_joins_every_child() -> laravel::Result<()> {
+    let query = User::query().join_relationship(join::posts());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2, 3, 4]);
+
+    let query = User::query()
+        .join_relationship(join::posts())
+        .filter(db::col("posts.title").eq("Rust"));
+    assert_eq!(sorted_ids(query).await?, [1]);
+    Ok(())
+}
+
+pub async fn has_one_joins_the_child() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::profile())
+        .filter(db::col("user_profiles.city").eq("Porto"));
+    assert_eq!(sorted_ids(query).await?, [3]);
+    Ok(())
+}
+
+pub async fn nested_relations_join_in_order() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::posts().then(join::comments()))
+        .filter(db::col("comments.votes").ge(5));
+    assert_eq!(sorted_ids(query).await?, [1, 1, 3]);
+
+    let query = Country::query()
+        .join_relationship(join::country_posts().then(join::comments()))
+        .filter(db::col("comments.votes").ge(5));
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2]);
+    Ok(())
+}
+
+pub async fn belongs_to_many_joins_the_join_table() -> laravel::Result<()> {
+    let query = Post::query()
+        .join_relationship(join::tags())
+        .filter(db::col("tags.name").eq("rust"));
+    assert_eq!(sorted_ids(query).await?, [1, 2]);
+
+    let featured = join::tags().on_intermediate(|join| {
+        let featured = join.column("featured");
+        join.filter(featured.eq(true))
+    });
+    let query = Post::query().join_relationship(featured);
+    assert_eq!(sorted_ids(query).await?, [1, 3]);
+    Ok(())
+}
+
+pub async fn has_many_through_joins_the_intermediate_table() -> laravel::Result<()> {
+    let query = Country::query().join_relationship(join::country_posts());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 2, 2]);
+
+    let query =
+        Country::query().join_relationship(join::country_posts().intermediate_soft_deletes());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 2]);
+
+    let query = Country::query().join_relationship(
+        join::country_posts()
+            .intermediate_soft_deletes()
+            .soft_deletes(),
+    );
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1]);
+    Ok(())
+}
+
+pub async fn morph_many_joins_the_parents_type() -> laravel::Result<()> {
+    let query = Post::query().join_relationship(join::post_images());
+    assert_eq!(sorted_ids(query).await?, [1, 3]);
+
+    let query = User::query().join_relationship(join::user_images());
+    assert_eq!(sorted_ids(query).await?, [2]);
+    Ok(())
+}
+
+pub async fn morph_to_joins_one_morphable_model() -> laravel::Result<()> {
+    let query = Image::query().join_relationship(join::imageable_post());
+    assert_eq!(sorted_ids(query).await?, [1, 2]);
+
+    let query = Image::query()
+        .join_relationship(join::imageable_post())
+        .filter(db::col("posts.title").eq("Joins"));
+    assert_eq!(sorted_ids(query).await?, [2]);
+    Ok(())
+}
+
+pub async fn morph_to_many_joins_the_polymorphic_join_table() -> laravel::Result<()> {
+    let query = User::query().join_relationship(join::user_tags());
+    assert_eq!(sorted_ids(query).await?, [1, 3]);
+
+    let query = User::query()
+        .join_relationship(join::user_tags())
+        .filter(db::col("tags.name").eq("php"));
+    assert_eq!(sorted_ids(query).await?, [3]);
+
+    let query = Tag::query().join_relationship(join::tagged_users());
+    assert_eq!(sorted_ids(query).await?, [1, 2]);
+
+    let query = Tag::query().join_relationship(join::tagged_posts());
+    assert_eq!(sorted_ids(query).await?, [1]);
+    Ok(())
+}
+
+pub async fn callbacks_add_join_conditions() -> laravel::Result<()> {
+    let drafts = join::posts().on(|join| {
+        let published = join.qualify(Post::published);
+        join.filter(published.eq(false))
+    });
+    assert_eq!(
+        sorted_ids(User::query().join_relationship(drafts)).await?,
+        [1]
+    );
+
+    let nested = join::posts().then(join::comments().on(|join| {
+        let votes = join.qualify(Comment::votes);
+        join.filter(votes.gt(4))
+    }));
+    assert_eq!(
+        sorted_ids(User::query().join_relationship(nested)).await?,
+        [1, 1, 3]
+    );
+    Ok(())
+}
+
+pub async fn relation_conditions_apply_unless_disabled() -> laravel::Result<()> {
+    let query = Post::query().join_relationship(join::approved_comments());
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+
+    let query = Post::query()
+        .join_relationship(join::approved_comments())
+        .filter(db::col("comments.id").eq(2));
+    assert_eq!(sorted_ids(query).await?, [0_i64; 0]);
+
+    let query = Post::query()
+        .join_relationship(join::approved_comments().without_extra_conditions())
+        .filter(db::col("comments.id").eq(2));
+    assert_eq!(sorted_ids(query).await?, [1]);
+    Ok(())
+}
+
+pub async fn scopes_apply_inside_joins() -> laravel::Result<()> {
+    assert_eq!(
+        sorted_ids(Post::query().scope(published)).await?,
+        [1, 3, 4, 5]
+    );
+
+    let query = User::query().join_relationship(join::posts().on(|join| join.scope(published)));
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+
+    let aliased = join::posts().alias("p").on(|join| join.scope(published));
+    let query = User::query()
+        .join_relationship(aliased)
+        .filter(db::col("p.title").eq("Hello"));
+    assert_eq!(sorted_ids(query).await?, [1]);
+    Ok(())
+}
+
+pub async fn soft_deleted_rows_are_skipped() -> laravel::Result<()> {
+    let query = User::query().join_relationship(join::posts().soft_deletes());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2, 4]);
+
+    let query =
+        User::query().join_relationship(join::posts().soft_deletes().on(JoinClause::with_trashed));
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2, 3, 4]);
+
+    let query =
+        User::query().join_relationship(join::posts().soft_deletes().on(JoinClause::only_trashed));
+    assert_eq!(sorted_ids(query).await?, [3]);
+
+    let query = Post::query().join_relationship(join::user().soft_deletes_column("deleted_at"));
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+
+    let query =
+        User::query().join_relationship(join::posts().soft_deletes().without_extra_conditions());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2, 3, 4]);
+    Ok(())
+}
+
+pub async fn aliases_name_the_joined_tables() -> laravel::Result<()> {
+    let author = join::user().alias("author").on(|join| {
+        let name = join.qualify(User::name);
+        join.filter(name.eq("Bob"))
+    });
+    assert_eq!(
+        sorted_ids(Post::query().join_relationship(author)).await?,
+        [3]
+    );
+
+    // A category joined to its parent category reads the same table twice.
+    let query = Category::query().join_relationship(join::parent().alias("parents").on(|join| {
+        let title = join.qualify(Category::title);
+        join.filter(title.eq("News"))
+    }));
+    assert_eq!(sorted_ids(query).await?, [2]);
+
+    let query =
+        Post::query().join_relationship(join::tags().intermediate_alias("pivot").alias("t").on(
+            |join| {
+                let name = join.qualify(Tag::name);
+                join.filter(name.eq("php"))
+            },
+        ));
+    assert_eq!(sorted_ids(query).await?, [3]);
+    Ok(())
+}
+
+pub async fn using_alias_generates_aliases() -> laravel::Result<()> {
+    let query = Category::query().join_relationship_using_alias(join::parent());
+    assert_eq!(sorted_ids(query).await?, [2]);
+
+    // The same relation twice, each under its own alias.
+    let query = User::query()
+        .join_relationship_using_alias(join::posts())
+        .join_relationship_using_alias(join::posts());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 1, 2, 3, 4]);
+
+    let query = Post::query().left_join_relationship_using_alias(join::tags());
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4, 5]);
+
+    let query = Post::query().right_join_relationship_using_alias(join::user());
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+pub async fn join_types_keep_their_rows() -> laravel::Result<()> {
+    let query = User::query()
+        .left_join_relationship(join::profile())
+        .filter(db::col("user_profiles.id").is_null());
+    assert_eq!(sorted_ids(query).await?, [4]);
+
+    let query = User::query()
+        .join_relationship(join::profile().on(JoinClause::left))
+        .filter(db::col("user_profiles.id").is_null());
+    assert_eq!(sorted_ids(query).await?, [4]);
+
+    let query = User::query().right_join_relationship(join::profile());
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3]);
+
+    let query = User::query().left_join_relationship(join::profile().on(JoinClause::inner));
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3]);
+    Ok(())
+}
+
+pub async fn a_relation_joined_before_is_not_joined_again() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::posts())
+        .join_relationship(join::posts().then(join::comments()));
+    assert_eq!(sorted_ids(query).await?, [1, 1, 1, 2, 3]);
+
+    let query = User::query()
+        .join_relationship(join::posts())
+        .order_by_power_joins(join::posts(), Post::title, Direction::Asc);
+    assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
+    Ok(())
+}
+
+// --- powerJoinHas ------------------------------------------------------------------------------
+
+pub async fn power_join_has_keeps_models_with_related_rows() -> laravel::Result<()> {
+    assert_eq!(
+        sorted_ids(User::query().power_join_has(join::posts())).await?,
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        sorted_ids(User::query().power_join_has(join::profile())).await?,
+        [1, 2, 3]
+    );
+
+    let comments = join::posts().then(join::comments());
+    assert_eq!(
+        sorted_ids(User::query().power_join_has(comments)).await?,
+        [1, 2, 3]
+    );
+
+    let comments = join::posts().then(join::comments().soft_deletes());
+    assert_eq!(
+        sorted_ids(User::query().power_join_has(comments)).await?,
+        [1, 3]
+    );
+
+    assert_eq!(
+        sorted_ids(Post::query().power_join_has(join::tags())).await?,
+        [1, 2, 3]
+    );
+    assert_eq!(
+        sorted_ids(Post::query().power_join_has(join::post_images())).await?,
+        [1, 3]
+    );
+    Ok(())
+}
+
+pub async fn power_join_has_counts_related_rows() -> laravel::Result<()> {
+    let query = User::query().power_join_has_count(join::posts(), |count| count.ge(2));
+    assert_eq!(sorted_ids(query).await?, [1]);
+
+    let query = Post::query().power_join_has_count(join::comments(), |count| count.eq(1));
+    assert_eq!(sorted_ids(query).await?, [2, 3, 4]);
+    Ok(())
+}
+
+pub async fn power_join_where_has_filters_related_rows() -> laravel::Result<()> {
+    let query = User::query().power_join_where_has(join::posts(), |join| {
+        let published = join.qualify(Post::published);
+        join.filter(published.eq(false))
+    });
+    assert_eq!(sorted_ids(query).await?, [1]);
+
+    let query = User::query().power_join_where_has(join::posts(), |join| join.scope(published));
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+    Ok(())
+}
+
+pub async fn power_join_doesnt_have_keeps_models_without_related_rows() -> laravel::Result<()> {
+    let query = User::query().power_join_doesnt_have(join::profile());
+    assert_eq!(sorted_ids(query).await?, [4]);
+
+    let query = User::query().power_join_doesnt_have(join::posts().then(join::comments()));
+    assert_eq!(sorted_ids(query).await?, [4]);
+
+    let comments = join::posts().then(join::comments().soft_deletes());
+    let query = User::query().power_join_doesnt_have(comments);
+    assert_eq!(sorted_ids(query).await?, [2, 4]);
+
+    let query = Post::query().power_join_doesnt_have(join::comments());
+    assert_eq!(sorted_ids(query).await?, [5]);
+    Ok(())
+}
+
+// --- orderByPowerJoins -------------------------------------------------------------------------
+
+pub async fn order_by_power_joins_orders_by_a_related_column() -> laravel::Result<()> {
+    let query = Post::query()
+        .order_by_power_joins(join::user(), User::name, Direction::Desc)
+        .order_by(Post::id);
+    assert_eq!(ids(query).await?, [5, 4, 3, 1, 2]);
+
+    let query =
+        User::query().order_by_power_joins(join::profile(), UserProfile::city, Direction::Asc);
+    assert_eq!(ids(query).await?, [1, 3, 2]);
+
+    let query = User::query().order_by_power_joins(
+        join::posts().then(join::comments()),
+        Comment::votes,
+        Direction::Desc,
+    );
+    assert_eq!(ids(query).await?, [1, 3, 1, 1, 2]);
+
+    let query =
+        User::query().order_by_power_joins(join::posts().alias("p"), Post::title, Direction::Asc);
+    assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
+    Ok(())
+}
+
+pub async fn order_by_left_power_joins_keeps_models_without_related_rows() -> laravel::Result<()> {
+    let query =
+        User::query().order_by_left_power_joins(join::profile(), UserProfile::city, Direction::Asc);
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+    Ok(())
+}
+
+pub async fn order_by_power_joins_aggregates() -> laravel::Result<()> {
+    let count = Post::query()
+        .order_by_power_joins_count(join::comments(), Comment::id, Direction::Desc)
+        .order_by(Post::id);
+    assert_eq!(ids(count).await?, [1, 2, 3, 4]);
+
+    let left_count = Post::query()
+        .order_by_left_power_joins_count(join::comments(), Comment::id, Direction::Desc)
+        .order_by(Post::id);
+    assert_eq!(ids(left_count).await?, [1, 2, 3, 4, 5]);
+
+    let sum =
+        Post::query().order_by_power_joins_sum(join::comments(), Comment::votes, Direction::Desc);
+    assert_eq!(ids(sum).await?, [2, 1, 4, 3]);
+
+    let avg =
+        Post::query().order_by_power_joins_avg(join::comments(), Comment::votes, Direction::Desc);
+    assert_eq!(ids(avg).await?, [2, 4, 1, 3]);
+
+    let min =
+        Post::query().order_by_power_joins_min(join::comments(), Comment::votes, Direction::Asc);
+    assert_eq!(ids(min).await?, [3, 1, 4, 2]);
+
+    let max =
+        Post::query().order_by_power_joins_max(join::comments(), Comment::votes, Direction::Desc);
+    assert_eq!(ids(max).await?, [2, 4, 1, 3]);
+
+    let users = User::query().order_by_power_joins_sum(
+        join::posts().then(join::comments()),
+        Comment::votes,
+        Direction::Desc,
+    );
+    assert_eq!(ids(users).await?, [1, 3, 2]);
+
+    // Left joins keep post 5, whose aggregate is NULL. Databases sort NULL differently, so
+    // only the rows are compared.
+    for query in [
+        Post::query().order_by_left_power_joins_sum(
+            join::comments(),
+            Comment::votes,
+            Direction::Desc,
+        ),
+        Post::query().order_by_left_power_joins_avg(
+            join::comments(),
+            Comment::votes,
+            Direction::Desc,
+        ),
+        Post::query().order_by_left_power_joins_min(
+            join::comments(),
+            Comment::votes,
+            Direction::Desc,
+        ),
+        Post::query().order_by_left_power_joins_max(
+            join::comments(),
+            Comment::votes,
+            Direction::Desc,
+        ),
+    ] {
+        assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4, 5]);
+    }
+    Ok(())
+}
+
+/// Declares one test per scenario, on the application that `app` builds.
+#[macro_export]
+macro_rules! scenario_tests {
+    ($(#[$attribute:meta])* app = $app:path) => {
+        $crate::scenario_tests!(
+            [$(#[$attribute])*] app = $app;
+            belongs_to_joins_the_owner,
+            has_many_joins_every_child,
+            has_one_joins_the_child,
+            nested_relations_join_in_order,
+            belongs_to_many_joins_the_join_table,
+            has_many_through_joins_the_intermediate_table,
+            morph_many_joins_the_parents_type,
+            morph_to_joins_one_morphable_model,
+            morph_to_many_joins_the_polymorphic_join_table,
+            callbacks_add_join_conditions,
+            relation_conditions_apply_unless_disabled,
+            scopes_apply_inside_joins,
+            soft_deleted_rows_are_skipped,
+            aliases_name_the_joined_tables,
+            using_alias_generates_aliases,
+            join_types_keep_their_rows,
+            a_relation_joined_before_is_not_joined_again,
+            power_join_has_keeps_models_with_related_rows,
+            power_join_has_counts_related_rows,
+            power_join_where_has_filters_related_rows,
+            power_join_doesnt_have_keeps_models_without_related_rows,
+            order_by_power_joins_orders_by_a_related_column,
+            order_by_left_power_joins_keeps_models_without_related_rows,
+            order_by_power_joins_aggregates,
+        );
+    };
+    ($attributes:tt app = $app:path; $($scenario:ident),+ $(,)?) => {
+        $($crate::scenario_tests!(@one $attributes $app, $scenario);)+
+    };
+    (@one [$($attribute:tt)*] $app:path, $scenario:ident) => {
+        #[laravel::test(app = $app)]
+        $($attribute)*
+        async fn $scenario() -> laravel::Result<()> {
+            common::$scenario().await
+        }
+    };
+}
