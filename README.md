@@ -156,9 +156,13 @@ User::query().join_relationship(join::posts().soft_deletes().on(JoinClause::only
 Country::query().join_relationship(join::country_posts().intermediate_soft_deletes());
 ```
 
-A relation already joined on the same keys, under the same alias, isn't joined again, so
+A relation already joined with the same condition (keys, morph type, relation conditions,
+callbacks and soft deletes), under the same alias, isn't joined again, so
 `join_relationship(posts())` followed by `order_by_power_joins(posts(), ...)` joins `posts` once,
-as in the PHP package.
+as in the PHP package. Another relation over the same table, such as `approved_comments()` after
+`comments()`, is joined again and fails as a duplicate table unless one of them has an alias.
+Existence queries (`power_join_has` and the rest) always add their own joins, as `powerJoinHas`
+does.
 
 ## Querying relationship existence with joins
 
@@ -205,8 +209,14 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 - `power_join_has` and the aggregate orderings group by the model's key, which PostgreSQL and MySQL
   accept beside `users.*` because the key determines the other columns.
 - laravel-rust keeps a query's joins private, so the crate tells whether a query already joins a
-  table by compiling the query with `Builder::to_sql` and looking for the join's text. A query built
-  outside the application, where it can't compile, joins again.
+  table by compiling the query with `Builder::to_sql` and looking for the whole join, with its bound
+  values, in the outer statement, not in a subquery. The SQL text is read with the crate's own
+  lexer and the reading is checked against the bindings the framework returns; whenever it can't
+  be checked, and for a query built outside the application, where it can't compile, the crate
+  joins again.
+  Bound values count as the same only when they are: two values of different types that a driver
+  happens to send alike, such as a decimal `1` and an integer `1`, count as different, so the
+  join is added again and fails as a duplicate.
 
 ## Compared with eloquent-power-joins (PHP)
 
@@ -230,7 +240,7 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 | Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.2 has no soft deletes) |
 | `withTrashed`, `onlyTrashed` inside joins | ✓ | ✓ `JoinClause::with_trashed`, `JoinClause::only_trashed` |
 | Join type inside the callback (`$join->left()`) | ✓ | ✓ `left`, `right`, `inner` |
-| Skip a relation already joined | ✓ | ✓ (same keys and alias; read from the compiled SQL) |
+| Skip a relation already joined | ✓ (by relation name) | ✓ (same whole join condition and alias, read from the compiled SQL; existence queries never skip) |
 | `powerJoinHas`, `powerJoinWhereHas`, `powerJoinDoesntHave` | ✓ | ✓ `power_join_has`, `power_join_where_has`, `power_join_doesnt_have` |
 | `powerJoinHas` operator and count | ✓ `('posts', '>=', 3)` | ✓ `power_join_has_count(posts(), \|count\| count.ge(3))` |
 | `powerJoinHas` with `or` boolean | `$boolean` parameter, unused | — |

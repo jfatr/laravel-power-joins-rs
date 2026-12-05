@@ -144,3 +144,80 @@ fn joins_build_outside_the_application() {
         .order_by_power_joins_count(join::posts(), Post::id, Direction::Desc);
     drop(query);
 }
+
+/// A join inside a subquery belongs to the subquery: the outer query still joins its own table.
+#[laravel::test(app = sqlite)]
+async fn a_join_inside_a_subquery_doesnt_count_as_joined() -> laravel::Result<()> {
+    let with_posts = User::query().join_relationship(join::posts());
+    let query = User::query()
+        .filter(laravel::db::exists(with_posts))
+        .order_by_power_joins(join::posts(), Post::title, Direction::Asc);
+    assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
+    Ok(())
+}
+
+/// An existence check through a relation the query already joins adds its own join, as
+/// `powerJoinHas` does, so it fails loudly instead of dropping its callback's conditions.
+#[laravel::test(app = sqlite)]
+async fn power_join_where_has_after_a_join_keeps_its_conditions() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::posts())
+        .power_join_where_has(join::posts(), |join| {
+            let published = join.qualify(Post::published);
+            join.filter(published.eq(false))
+        });
+    assert!(sorted_ids(query).await.is_err());
+    Ok(())
+}
+
+/// A question mark inside a PostgreSQL dollar-quoted string isn't a placeholder: the same join
+/// with the same raw condition is still joined once.
+#[laravel::test(app = sqlite)]
+async fn a_dollar_quoted_question_mark_still_reuses_the_join() -> laravel::Result<()> {
+    let not_marked =
+        || join::posts().on(|join| join.filter(laravel::db::raw!("posts.title <> $$?$$")));
+    let query = User::query()
+        .join_relationship(not_marked())
+        .order_by_power_joins(not_marked(), Post::title, Direction::Asc);
+    assert_eq!(sql(&query).matches(" join ").count(), 1, "{}", sql(&query));
+
+    // A question mark in a quoted string, which SQLite runs, reads the same way.
+    let not_marked =
+        || join::posts().on(|join| join.filter(laravel::db::raw!("posts.title <> '?'")));
+    let query = User::query()
+        .join_relationship(not_marked())
+        .order_by_power_joins(not_marked(), Post::title, Direction::Asc);
+    assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
+    Ok(())
+}
+
+/// SQLite reads `[--]` as an identifier, not a comment: the lexer's misreading shows in the count
+/// of placeholders, so joins with other bound values are joined again, never skipped.
+#[laravel::test(app = sqlite)]
+async fn a_misread_join_is_joined_again() -> laravel::Result<()> {
+    let published = |value: bool| {
+        join::posts().on(move |join| {
+            let published = join.qualify(Post::published);
+            join.filter(laravel::db::raw!("exists (select 1 as [--])"))
+                .filter(published.eq(value))
+        })
+    };
+    let query = User::query()
+        .join_relationship(published(true))
+        .join_relationship(published(false));
+    assert_eq!(sql(&query).matches(" join ").count(), 2, "{}", sql(&query));
+    assert!(ids(query).await.is_err());
+    Ok(())
+}
+
+/// A backslash in a literal is an ordinary character, so the same join is still joined once.
+#[laravel::test(app = sqlite)]
+async fn a_backslash_in_a_literal_still_reuses_the_join() -> laravel::Result<()> {
+    let query = User::query()
+        .join_relationship(join::posts())
+        .filter(laravel::db::raw!(r"users.name <> 'A\B'"))
+        .order_by_power_joins(join::posts(), Post::title, Direction::Asc);
+    assert_eq!(sql(&query).matches(" join ").count(), 1, "{}", sql(&query));
+    assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
+    Ok(())
+}

@@ -24,3 +24,19 @@ scenario_tests!(
     #[ignore = "needs POWER_JOINS_TEST_MYSQL_URL"]
     app = mysql
 );
+
+/// Join text inside a MySQL `#` comment isn't a join: the relation is still joined.
+#[laravel::test(app = mysql)]
+#[ignore = "needs POWER_JOINS_TEST_MYSQL_URL"]
+async fn join_text_in_a_hash_comment_isnt_a_join() -> laravel::Result<()> {
+    use common::{User, join, sorted_ids};
+    use laravel_power_joins::PowerJoins;
+
+    let query = User::query()
+        .filter(laravel::db::raw!(
+            "1 = 1 # join `posts` on `posts`.`user_id` = `users`.`id`"
+        ))
+        .join_relationship(join::posts());
+    assert_eq!(sorted_ids(query).await?, [1, 1, 2, 3, 4]);
+    Ok(())
+}

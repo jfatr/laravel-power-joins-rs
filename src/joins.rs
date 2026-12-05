@@ -15,6 +15,10 @@ struct Plan {
     kind: JoinType,
     /// Whether tables without an alias of their own get a generated one.
     use_alias: bool,
+    /// Whether a table the query already joins with the same condition isn't joined again, as
+    /// the PHP package's `joinRelationship` and orderings skip a relation they joined before.
+    /// Existence queries never reuse a join: their count needs their own left join.
+    reuse: bool,
 }
 
 /// The last table that a path joined.
@@ -40,15 +44,6 @@ fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Bu
         let keys =
             qualified(&qualifier, &step.own_key).eq(qualified(&previous, &step.previous_key));
         let source = table.source();
-
-        if already_joined(&query, &source, &keys) {
-            previous = qualifier;
-            joined = Joined {
-                qualifier: previous.clone(),
-                key: step.key,
-            };
-            continue;
-        }
 
         let mut join = JoinClause::<()>::new(
             table.name,
@@ -78,7 +73,10 @@ fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Bu
             join = join.filter(trashed);
         }
 
-        query = push_join(query, join.kind, source, all(join.conditions));
+        let on = all(join.conditions);
+        if !(plan.reuse && already_joined(&query, &source, &on)) {
+            query = push_join(query, join.kind, source, on);
+        }
         previous = qualifier;
         joined = Joined {
             qualifier: previous.clone(),
@@ -126,8 +124,10 @@ fn model_key<M: Model>() -> Expr {
 pub trait PowerJoins<M: Model>: Sized {
     /// Joins `relation` with `inner join`s, as the PHP package's `joinRelationship`.
     ///
-    /// A table that the query already joins on the same keys, under the same alias, isn't joined
-    /// again, as the PHP package skips a relation it already joined.
+    /// A table that the query already joins with the same condition (keys, morph type, relation
+    /// conditions, callbacks and soft deletes), under the same alias, isn't joined again, as the
+    /// PHP package skips a relation it already joined. The joins and orderings skip it; another
+    /// relation over the same table needs an alias, or the duplicate join fails.
     #[must_use]
     fn join_relationship<N, S>(self, relation: PowerRelation<M, N, S>) -> Self;
 
@@ -159,6 +159,8 @@ pub trait PowerJoins<M: Model>: Sized {
     /// the model's key and `having count(related key) >= 1`, as the PHP package's `powerJoinHas`.
     ///
     /// The conditions of the relation's callbacks ([`PowerRelation::on`]) go into the joins.
+    /// Existence queries always add their own joins, as the PHP package's `powerJoinHas`: after
+    /// a join of the same relation, give one of them an alias ([`PowerRelation::alias`]).
     #[must_use]
     fn power_join_has<N: Model, S>(self, relation: PowerRelation<M, N, S>) -> Self;
 
@@ -318,6 +320,7 @@ fn order_by<M: Model, N, S, T>(
     let plan = Plan {
         kind,
         use_alias: false,
+        reuse: true,
     };
     let (query, joined) = join_path(query, &relation.steps, plan);
     let column = qualified(&joined.qualifier, column.name());
@@ -338,6 +341,7 @@ fn has<M: Model, N, S>(
     let plan = Plan {
         kind: JoinType::Left,
         use_alias: false,
+        reuse: false,
     };
     let (query, joined) = join_path(query, &relation.steps, plan);
     let key = joined
@@ -353,6 +357,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Inner,
             use_alias: false,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }
@@ -361,6 +366,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Left,
             use_alias: false,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }
@@ -369,6 +375,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Right,
             use_alias: false,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }
@@ -377,6 +384,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Inner,
             use_alias: true,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }
@@ -385,6 +393,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Left,
             use_alias: true,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }
@@ -393,6 +402,7 @@ impl<M: Model> PowerJoins<M> for Builder<M> {
         let plan = Plan {
             kind: JoinType::Right,
             use_alias: true,
+            reuse: true,
         };
         join_path(self, &relation.steps, plan).0
     }

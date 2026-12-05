@@ -624,6 +624,64 @@ pub async fn a_relation_joined_before_is_not_joined_again() -> laravel::Result<(
     Ok(())
 }
 
+pub async fn other_relations_over_one_table_are_joined_again() -> laravel::Result<()> {
+    // Same table and keys, other conditions: a second join, which fails without an alias
+    // instead of reading the approved comments as all of them.
+    let query = Post::query()
+        .join_relationship(join::approved_comments())
+        .join_relationship(join::comments());
+    assert!(ids(query).await.is_err());
+
+    let query = Post::query()
+        .join_relationship(join::approved_comments())
+        .order_by_power_joins_count(
+            join::comments().alias("all_comments"),
+            Comment::id,
+            Direction::Desc,
+        );
+    // Post 1 has one approved comment of two; the others have one comment each.
+    let mut posts = ids(query).await?;
+    assert_eq!(posts.first(), Some(&1));
+    posts.sort_unstable();
+    assert_eq!(posts, [1, 2, 3, 4]);
+
+    // The same condition with the same bound value is the same join, joined once.
+    let query = Post::query()
+        .join_relationship(join::approved_comments())
+        .order_by_power_joins_count(join::approved_comments(), Comment::id, Direction::Desc);
+    assert_eq!(sorted_ids(query).await?, [1, 2, 3, 4]);
+
+    // The same condition with another bound value is another join.
+    let published = |value: bool| {
+        join::posts().on(move |join| {
+            let published = join.qualify(Post::published);
+            join.filter(published.eq(value))
+        })
+    };
+    let query = User::query()
+        .join_relationship(published(true))
+        .join_relationship(published(false));
+    assert!(ids(query).await.is_err());
+
+    // Ann has a published post and a draft.
+    let query = User::query()
+        .join_relationship(published(true))
+        .join_relationship(published(false).alias("drafts"));
+    assert_eq!(sorted_ids(query).await?, [1]);
+
+    // Existence queries add their own join, as `powerJoinHas` does.
+    let query = Post::query()
+        .join_relationship(join::comments())
+        .power_join_doesnt_have(join::comments());
+    assert!(ids(query).await.is_err());
+
+    let query = Post::query()
+        .left_join_relationship(join::comments())
+        .power_join_doesnt_have(join::comments().alias("all_comments"));
+    assert_eq!(sorted_ids(query).await?, [5]);
+    Ok(())
+}
+
 // --- powerJoinHas ------------------------------------------------------------------------------
 
 pub async fn power_join_has_keeps_models_with_related_rows() -> laravel::Result<()> {
@@ -814,6 +872,7 @@ macro_rules! scenario_tests {
             using_alias_generates_aliases,
             join_types_keep_their_rows,
             a_relation_joined_before_is_not_joined_again,
+            other_relations_over_one_table_are_joined_again,
             power_join_has_keeps_models_with_related_rows,
             power_join_has_counts_related_rows,
             power_join_where_has_filters_related_rows,
