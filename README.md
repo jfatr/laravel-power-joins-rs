@@ -23,18 +23,18 @@ Post::query().order_by_power_joins_count(join::comments(), Comment::id, Directio
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
 laravel-power-joins = { git = "https://github.com/jfatr/laravel-power-joins-rs" }
 ```
 
-Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.2.x application. The crate's `database-sqlite` (default),
+Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.3.x application. The crate's `database-sqlite` (default),
 `database-postgres` and `database-mysql` features only matter when it is built on its own; an
 application already picks its driver on its own `laravel` dependency.
 
 ## Describing the relations
 
-The PHP package reads the keys of the relations a model already declares. laravel-rust 0.2 keeps
+The PHP package reads the keys of the relations a model already declares. laravel-rust 0.3 keeps
 the keys of a `#[model]` relation private (see [What laravel-rust is missing](#what-laravel-rust-is-missing)),
 so a join describes each relation once more, with the functions that mirror the relation
 attributes, from the models' typed columns. The compiler checks that each column belongs to the
@@ -236,8 +236,8 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 | Relation's own `where` clauses applied to the join | ✓ | ✓ `.constrain(..)` |
 | `disableExtraConditions` | ✓ | ✓ `.without_extra_conditions()` |
 | Model scopes inside joins | ✓ `$join->published()` | ✓ `join.scope(published)` with a scope generic over `Filterable` |
-| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.2 has no global scopes) |
-| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.2 has no soft deletes) |
+| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.3 has no global scopes) |
+| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.3 has no soft deletes) |
 | `withTrashed`, `onlyTrashed` inside joins | ✓ | ✓ `JoinClause::with_trashed`, `JoinClause::only_trashed` |
 | Join type inside the callback (`$join->left()`) | ✓ | ✓ `left`, `right`, `inner` |
 | Skip a relation already joined | ✓ (by relation name) | ✓ (same whole join condition and alias, read from the compiled SQL; existence queries never skip) |
@@ -267,7 +267,7 @@ package does, instead of describing them again:
 - **Reading a query's joins.** `BuilderInternals` (`filters`) is public in `laravel-rust-database`
   but not exported by `laravel`, and has no `joins`. The crate tells whether a query already
   holds a join from `Builder::to_sql` instead.
-- **Soft deletes and global scopes.** laravel-rust 0.2 has neither, so the relation marks its model
+- **Soft deletes and global scopes.** laravel-rust 0.3 has neither, so the relation marks its model
   as soft-deleting, and scopes are functions over `Filterable`.
 
 ## Development

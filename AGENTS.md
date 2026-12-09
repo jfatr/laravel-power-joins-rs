@@ -17,7 +17,7 @@ It follows the conventions of Spatie's laravel-rust packages (`spatie-laravel-qu
 
 ## laravel-rust
 
-6. Depend on `laravel-rust` with a caret requirement (`version = "0.2"`), never an exact pin (`=0.2.x`):
+6. Depend on `laravel-rust` with a caret requirement (`version = "0.3"`), never an exact pin (`=0.3.x`):
    an exact pin cannot be combined with applications on a newer patch.
 7. Use the framework's public facade (`laravel::…`), never `laravel-rust-database` directly and never a
    `#[doc(hidden)]` item (`__name`, `AnyRelation`, `Definition`, `JoinTable`, `Variant`). The keys of

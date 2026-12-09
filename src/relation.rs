@@ -86,7 +86,7 @@ pub struct Intermediate;
 /// A relation from `P` to `N` that a query joins, or a path of relations, such as
 /// `posts().then(comments())` for the PHP package's `'posts.comments'`.
 ///
-/// laravel-rust 0.2 keeps the keys of a `#[model]` relation private, so a power join describes
+/// laravel-rust 0.3 keeps the keys of a `#[model]` relation private, so a power join describes
 /// the relation again from the models' columns, with the functions of this crate that mirror the
 /// relation attributes: [`belongs_to`], [`has_many`], [`belongs_to_many`],
 /// [`has_many_through`], [`morph_many`], [`morph_to`] and the others. The compiler checks that

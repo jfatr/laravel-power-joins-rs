@@ -72,7 +72,7 @@
 //! # fn main() {}
 //! ```
 //!
-//! laravel-rust 0.2 keeps the keys of a `#[model]` relation private, so the joins describe each
+//! laravel-rust 0.3 keeps the keys of a `#[model]` relation private, so the joins describe each
 //! relation again with the functions that mirror the relation attributes ([`belongs_to`],
 //! [`has_many`], [`belongs_to_many`], [`has_many_through`], [`morph_many`], [`morph_to`], ...),
 //! from the models' typed columns.
