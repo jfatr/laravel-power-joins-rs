@@ -137,15 +137,25 @@ pub(crate) fn already_joined<M>(query: &Builder<M>, source: &str, on: &Condition
     if laravel::context::Context::current().is_none() {
         return false;
     }
-    let (Ok(before), Ok(after)) = (
-        query.to_sql(),
-        query.clone().join(source, on.clone()).to_sql(),
-    ) else {
+    let Ok(before) = query.to_sql() else {
         return false;
     };
-    let (Some(before_lexed), Some(after_lexed)) =
-        (Lexed::of(before.text()), Lexed::of(after.text()))
-    else {
+    // holds() needs a literal "join " in the original SQL. Placeholder
+    // normalization cannot introduce one. Avoid compiling a second query
+    // for the first join, and leave all positive matches to the lexer.
+    if !before.text().contains("join ") {
+        return false;
+    }
+    let Some(before_lexed) = Lexed::of(before.text()) else {
+        return false;
+    };
+    if before_lexed.placeholders() != before.bindings().len() {
+        return false;
+    }
+    let Ok(after) = query.clone().join(source, on.clone()).to_sql() else {
+        return false;
+    };
+    let Some(after_lexed) = Lexed::of(after.text()) else {
         return false;
     };
     let Some((added_at, added)) = inserted(&before_lexed.text, &after_lexed.text) else {
@@ -155,9 +165,7 @@ pub(crate) fn already_joined<M>(query: &Builder<M>, source: &str, on: &Condition
         return false;
     };
     let join = &added[start..];
-    if before_lexed.placeholders() != before.bindings().len()
-        || after_lexed.placeholders() != after.bindings().len()
-    {
+    if after_lexed.placeholders() != after.bindings().len() {
         return false;
     }
     let first = after_lexed.states[added_at + start].placeholders;

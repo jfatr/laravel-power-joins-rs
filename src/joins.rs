@@ -30,9 +30,8 @@ struct Joined {
 /// Joins every table of `steps` to `query`, which reads `M`'s table, and returns the query with
 /// the last table's qualifier and key.
 fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Builder<M>, Joined) {
-    let mut previous = M::META.table.to_owned();
     let mut joined = Joined {
-        qualifier: previous.clone(),
+        qualifier: M::META.table.to_owned(),
         key: Some(M::META.key.name()),
     };
     for step in steps {
@@ -41,13 +40,13 @@ fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Bu
             table.alias = Some(unique_alias());
         }
         let qualifier = table.qualifier().to_owned();
-        let keys =
-            qualified(&qualifier, &step.own_key).eq(qualified(&previous, &step.previous_key));
+        let keys = qualified(&qualifier, &step.own_key)
+            .eq(qualified(&joined.qualifier, &step.previous_key));
         let source = table.source();
 
         let mut join = JoinClause::<()>::new(
             table.name,
-            table.alias.clone(),
+            table.alias,
             plan.kind,
             table.deleted_at.is_some(),
         );
@@ -56,7 +55,7 @@ fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Bu
             join = join.filter(qualified(&qualifier, column).eq(*morph));
         }
         if let Some((column, morph)) = &step.previous_morph {
-            join = join.filter(qualified(&previous, column).eq(*morph));
+            join = join.filter(qualified(&joined.qualifier, column).eq(*morph));
         }
         if !step.plain {
             for constraint in &step.constraints {
@@ -77,9 +76,8 @@ fn join_path<M: Model>(mut query: Builder<M>, steps: &[Step], plan: Plan) -> (Bu
         if !(plan.reuse && already_joined(&query, &source, &on)) {
             query = push_join(query, join.kind, source, on);
         }
-        previous = qualifier;
         joined = Joined {
-            qualifier: previous.clone(),
+            qualifier,
             key: step.key,
         };
     }
