@@ -221,3 +221,19 @@ async fn a_backslash_in_a_literal_still_reuses_the_join() -> laravel::Result<()>
     assert_eq!(ids(query).await?, [3, 4, 1, 2, 1]);
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn repeating_an_aliased_path_reuses_each_step() -> laravel::Result<()> {
+    let path = || join::posts().alias("p").then(join::comments().alias("c"));
+    let first = User::query()
+        .filter(User::id.gt(0))
+        .join_relationship(path());
+    let expected = sql(&first);
+    assert!(expected.contains("`c`.`post_id` = `p`.`id`"), "{expected}");
+    let original_ids = sorted_ids(first.clone()).await?;
+    let repeated = first.join_relationship(path());
+    assert_eq!(sql(&repeated), expected);
+    assert_eq!(repeated.to_sql()?.bindings().len(), 1);
+    assert_eq!(sorted_ids(repeated).await?, original_ids);
+    Ok(())
+}
