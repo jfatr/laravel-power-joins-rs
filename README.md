@@ -23,18 +23,30 @@ Post::query().order_by_power_joins_count(join::comments(), Comment::id, Directio
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
-laravel-power-joins = { git = "https://github.com/jfatr/laravel-power-joins-rs" }
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
+laravel-power-joins = "0.3"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.3.x application. The crate's `database-sqlite` (default),
+Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.4.x application. An application still on laravel-rust 0.3 uses
+`laravel-power-joins = "0.2"` (0.2.1). The crate's `database-sqlite` (default),
 `database-postgres` and `database-mysql` features only matter when it is built on its own; an
 application already picks its driver on its own `laravel` dependency.
 
+### Upgrading from laravel-rust 0.3
+
+The crate's API didn't change. laravel-rust 0.4 binds and stores a `laravel::str::Ulid` in
+lowercase, where 0.3 stored it in uppercase. Joins compare key columns with each other, so keys
+stored in one case still join, but on PostgreSQL and SQLite, which compare text by case, a
+lowercase foreign key written by 0.4 doesn't join an uppercase key stored by 0.3, and a `Ulid`
+in a join condition (`on`, `constrain`) doesn't match it. Lowercase the stored keys and the
+columns that reference them, as
+[laravel-rust's upgrade guide](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
+describes. MySQL's default collations ignore case, so rows there still join.
+
 ## Describing the relations
 
-The PHP package reads the keys of the relations a model already declares. laravel-rust 0.3 keeps
+The PHP package reads the keys of the relations a model already declares. laravel-rust 0.4 keeps
 the keys of a `#[model]` relation private (see [What laravel-rust is missing](#what-laravel-rust-is-missing)),
 so a join describes each relation once more, with the functions that mirror the relation
 attributes, from the models' typed columns. The compiler checks that each column belongs to the
@@ -206,6 +218,9 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 - Model queries still read only the model's columns: laravel-rust selects `users.*` when it reads
   models from a query with joins, as the PHP package sets the select. The SQL that `to_sql`
   shows reads `select *`, but the query that runs reads `users.*`.
+- The joins are part of the query, so they run on the query's connection: a related model on
+  another connection (`#[model(connection = "..")]`) is joined only if its table is in the same
+  database, as in the PHP package.
 - `power_join_has` and the aggregate orderings group by the model's key, which PostgreSQL and MySQL
   accept beside `users.*` because the key determines the other columns.
 - laravel-rust keeps a query's joins private, so the crate tells whether a query already joins a
@@ -236,8 +251,8 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 | Relation's own `where` clauses applied to the join | ✓ | ✓ `.constrain(..)` |
 | `disableExtraConditions` | ✓ | ✓ `.without_extra_conditions()` |
 | Model scopes inside joins | ✓ `$join->published()` | ✓ `join.scope(published)` with a scope generic over `Filterable` |
-| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.3 has no global scopes) |
-| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.3 has no soft deletes) |
+| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.4 has no global scopes) |
+| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.4 has no soft deletes) |
 | `withTrashed`, `onlyTrashed` inside joins | ✓ | ✓ `JoinClause::with_trashed`, `JoinClause::only_trashed` |
 | Join type inside the callback (`$join->left()`) | ✓ | ✓ `left`, `right`, `inner` |
 | Skip a relation already joined | ✓ (by relation name) | ✓ (same whole join condition and alias, read from the compiled SQL; existence queries never skip) |
@@ -267,7 +282,7 @@ package does, instead of describing them again:
 - **Reading a query's joins.** `BuilderInternals` (`filters`) is public in `laravel-rust-database`
   but not exported by `laravel`, and has no `joins`. The crate tells whether a query already
   holds a join from `Builder::to_sql` instead.
-- **Soft deletes and global scopes.** laravel-rust 0.3 has neither, so the relation marks its model
+- **Soft deletes and global scopes.** laravel-rust 0.4 has neither, so the relation marks its model
   as soft-deleting, and scopes are functions over `Filterable`.
 
 ## Development
