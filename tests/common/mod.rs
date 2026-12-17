@@ -226,7 +226,7 @@ pub fn ulid(text: &str) -> Ulid {
 
 /// Teams and members keyed by ULIDs:
 ///
-/// - team Red and its members Ana and Bea, written through `Ulid` values, so in lowercase;
+/// - team Red and its members Ana, Bea and Eve, written through `Ulid` values, so in lowercase;
 /// - team Old and its member Cal, written as uppercase text, as laravel-rust 0.3 stored a `Ulid`;
 /// - member Dan, written through `Ulid` values, so with Old's key in lowercase.
 async fn seed_ulids() -> laravel::Result<()> {
@@ -243,6 +243,7 @@ async fn seed_ulids() -> laravel::Result<()> {
     let members = [
         ("01JFA00000000000000000000A", RED, "Ana"),
         ("01JFA00000000000000000000B", RED, "Bea"),
+        ("01JFA00000000000000000000E", RED, "Eve"),
         ("01JFA00000000000000000000D", OLD, "Dan"),
     ];
     insert(
@@ -951,17 +952,26 @@ pub async fn order_by_power_joins_aggregates() -> laravel::Result<()> {
 /// lowercase keys. A lowercase foreign key written by 0.4 to an uppercase key stored by 0.3, or a
 /// `Ulid` compared with that key, only matches where text comparisons ignore case (MySQL's default
 /// collations): the README's upgrade notes say to lowercase stored keys.
+///
+/// Whether the database ignores case depends on the column's collation, not on the driver, so the
+/// scenario asks the database: a lowercase `Ulid` finds the uppercase key only where it does. The
+/// join compares columns with the same collation, so it follows the same comparison.
 pub async fn ulid_keys_join() -> laravel::Result<()> {
-    let ignores_case = matches!(
-        db::default_connection()?.driver(),
-        db::Driver::MySql | db::Driver::MariaDb
-    );
+    let old = Team::query().filter(Team::id.eq(ulid(OLD)));
+    let ignores_case = match team_names(old).await?.as_slice() {
+        [] => false,
+        [name] if name == "Old" => true,
+        other => panic!("unexpected teams for Old's key: {other:?}"),
+    };
+    if db::default_connection()?.driver() == db::Driver::Sqlite {
+        assert!(!ignores_case, "SQLite compares text by case");
+    }
 
     let query = Member::query().join_relationship(join::team());
     let expected: &[&str] = if ignores_case {
-        &["Ana", "Bea", "Cal", "Dan"]
+        &["Ana", "Bea", "Cal", "Dan", "Eve"]
     } else {
-        &["Ana", "Bea", "Cal"]
+        &["Ana", "Bea", "Cal", "Eve"]
     };
     assert_eq!(member_names(query).await?, expected);
 
@@ -970,7 +980,7 @@ pub async fn ulid_keys_join() -> laravel::Result<()> {
         let id = join.qualify(Team::id);
         join.filter(id.eq(red))
     }));
-    assert_eq!(member_names(query).await?, ["Ana", "Bea"]);
+    assert_eq!(member_names(query).await?, ["Ana", "Bea", "Eve"]);
 
     let query = Team::query().power_join_has_count(join::members(), |count| count.ge(2));
     let expected: &[&str] = if ignores_case {
@@ -983,12 +993,8 @@ pub async fn ulid_keys_join() -> laravel::Result<()> {
     let query =
         Team::query().order_by_power_joins_count(join::members(), Member::id, Direction::Desc);
     let teams: Vec<String> = query.get().await?.into_iter().map(|t| t.name).collect();
+    // Red has three members and Old at most two, so the order holds on every database.
     assert_eq!(teams, ["Red", "Old"]);
-
-    let old = ulid(OLD);
-    let query = Team::query().filter(Team::id.eq(old));
-    let expected: &[&str] = if ignores_case { &["Old"] } else { &[] };
-    assert_eq!(team_names(query).await?, expected);
     Ok(())
 }
 
