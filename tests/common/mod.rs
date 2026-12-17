@@ -9,6 +9,7 @@
 use laravel::Application;
 use laravel::db::{self, Builder, Direction, Values};
 use laravel::model::{Model, model};
+use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use laravel_power_joins::{
     Filterable, Intermediate, JoinClause, PowerJoins, PowerRelation, belongs_to, belongs_to_many,
@@ -79,6 +80,20 @@ pub struct Image {
     pub url: String,
 }
 
+/// A team keyed by a ULID, which laravel-rust 0.4 binds and stores in lowercase.
+#[model]
+pub struct Team {
+    pub id: Ulid,
+    pub name: String,
+}
+
+#[model]
+pub struct Member {
+    pub id: Ulid,
+    pub team_id: Ulid,
+    pub name: String,
+}
+
 /// The joins of the models' relations, as the PHP test models declare them.
 pub mod join {
     use super::*;
@@ -146,6 +161,14 @@ pub mod join {
     pub fn tagged_posts() -> PowerRelation<Tag, Post, Intermediate> {
         morphed_by_many("taggables", "taggable", "tag_id")
     }
+
+    pub fn members() -> PowerRelation<Team, Member> {
+        has_many(Member::team_id)
+    }
+
+    pub fn team() -> PowerRelation<Member, Team> {
+        belongs_to(Member::team_id)
+    }
 }
 
 /// The PHP test model's `scopePublished`, for queries and joins alike.
@@ -181,12 +204,71 @@ async fn insert(table: &str, rows: Vec<Values>) -> laravel::Result<()> {
 ///   4 (1 vote, soft-deleted) on post 3, 5 (7 votes) on post 4; post 5 has none;
 /// - post 1 has tag 1 (featured), post 2 tag 1, post 3 tag 2 (featured);
 /// - images 1 and 2 belong to posts 1 and 3, image 3 to user 2;
-/// - user 1 has the polymorphic tag 1, user 3 tag 2, and post 2 tag 1.
+/// - user 1 has the polymorphic tag 1, user 3 tag 2, and post 2 tag 1;
+/// - teams and members keyed by ULIDs, as [`seed_ulids`] describes.
 pub async fn seed() -> laravel::Result<()> {
     let deleted = Timestamp::now();
     seed_users(deleted).await?;
     seed_posts(deleted).await?;
-    seed_polymorphic().await
+    seed_polymorphic().await?;
+    seed_ulids().await
+}
+
+/// The ULID of team Red, bound by laravel-rust 0.4 in lowercase.
+pub const RED: &str = "01JFA000000000000000000RED";
+/// The ULID of team Old, stored in uppercase as laravel-rust 0.3 stored ULIDs.
+pub const OLD: &str = "01JFA0000000000000000000FF";
+
+/// The ULID `text`, in either case.
+pub fn ulid(text: &str) -> Ulid {
+    text.parse().expect("a valid ULID")
+}
+
+/// Teams and members keyed by ULIDs:
+///
+/// - team Red and its members Ana, Bea and Eve, written through `Ulid` values, so in lowercase;
+/// - team Old and its member Cal, written as uppercase text, as laravel-rust 0.3 stored a `Ulid`;
+/// - member Dan, written through `Ulid` values, so with Old's key in lowercase.
+async fn seed_ulids() -> laravel::Result<()> {
+    insert(
+        "teams",
+        vec![Values::new().set("id", ulid(RED)).set("name", "Red")],
+    )
+    .await?;
+    insert(
+        "teams",
+        vec![Values::new().set("id", OLD).set("name", "Old")],
+    )
+    .await?;
+    let members = [
+        ("01JFA00000000000000000000A", RED, "Ana"),
+        ("01JFA00000000000000000000B", RED, "Bea"),
+        ("01JFA00000000000000000000E", RED, "Eve"),
+        ("01JFA00000000000000000000D", OLD, "Dan"),
+    ];
+    insert(
+        "members",
+        members
+            .into_iter()
+            .map(|(id, team, name)| {
+                Values::new()
+                    .set("id", ulid(id))
+                    .set("team_id", ulid(team))
+                    .set("name", name)
+            })
+            .collect(),
+    )
+    .await?;
+    insert(
+        "members",
+        vec![
+            Values::new()
+                .set("id", "01JFA00000000000000000000C")
+                .set("team_id", OLD)
+                .set("name", "Cal"),
+        ],
+    )
+    .await
 }
 
 async fn seed_users(deleted: Timestamp) -> laravel::Result<()> {
@@ -358,6 +440,20 @@ pub async fn sorted_ids<M: Model<Key = i64>>(query: Builder<M>) -> laravel::Resu
     let mut ids = ids(query).await?;
     ids.sort_unstable();
     Ok(ids)
+}
+
+/// The names of the members `query` returns, sorted.
+pub async fn member_names(query: Builder<Member>) -> laravel::Result<Vec<String>> {
+    let mut names: Vec<String> = query.get().await?.into_iter().map(|m| m.name).collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// The names of the teams `query` returns, sorted.
+pub async fn team_names(query: Builder<Team>) -> laravel::Result<Vec<String>> {
+    let mut names: Vec<String> = query.get().await?.into_iter().map(|t| t.name).collect();
+    names.sort_unstable();
+    Ok(names)
 }
 
 // --- joinRelationship --------------------------------------------------------------------------
@@ -849,6 +945,59 @@ pub async fn order_by_power_joins_aggregates() -> laravel::Result<()> {
     Ok(())
 }
 
+// --- ULID keys --------------------------------------------------------------------------------
+
+/// laravel-rust 0.4 binds a `Ulid` in lowercase. Joins compare key columns, so keys written in
+/// one case join, uppercase keys stored by 0.3 included, and a `Ulid` in a join condition matches
+/// lowercase keys. A lowercase foreign key written by 0.4 to an uppercase key stored by 0.3, or a
+/// `Ulid` compared with that key, only matches where text comparisons ignore case (MySQL's default
+/// collations): the README's upgrade notes say to lowercase stored keys.
+///
+/// Whether the database ignores case depends on the column's collation, not on the driver, so the
+/// scenario asks the database: a lowercase `Ulid` finds the uppercase key only where it does. The
+/// join compares columns with the same collation, so it follows the same comparison.
+pub async fn ulid_keys_join() -> laravel::Result<()> {
+    let old = Team::query().filter(Team::id.eq(ulid(OLD)));
+    let ignores_case = match team_names(old).await?.as_slice() {
+        [] => false,
+        [name] if name == "Old" => true,
+        other => panic!("unexpected teams for Old's key: {other:?}"),
+    };
+    if db::default_connection()?.driver() == db::Driver::Sqlite {
+        assert!(!ignores_case, "SQLite compares text by case");
+    }
+
+    let query = Member::query().join_relationship(join::team());
+    let expected: &[&str] = if ignores_case {
+        &["Ana", "Bea", "Cal", "Dan", "Eve"]
+    } else {
+        &["Ana", "Bea", "Cal", "Eve"]
+    };
+    assert_eq!(member_names(query).await?, expected);
+
+    let red = ulid(RED);
+    let query = Member::query().join_relationship(join::team().on(move |join| {
+        let id = join.qualify(Team::id);
+        join.filter(id.eq(red))
+    }));
+    assert_eq!(member_names(query).await?, ["Ana", "Bea", "Eve"]);
+
+    let query = Team::query().power_join_has_count(join::members(), |count| count.ge(2));
+    let expected: &[&str] = if ignores_case {
+        &["Old", "Red"]
+    } else {
+        &["Red"]
+    };
+    assert_eq!(team_names(query).await?, expected);
+
+    let query =
+        Team::query().order_by_power_joins_count(join::members(), Member::id, Direction::Desc);
+    let teams: Vec<String> = query.get().await?.into_iter().map(|t| t.name).collect();
+    // Red has three members and Old at most two, so the order holds on every database.
+    assert_eq!(teams, ["Red", "Old"]);
+    Ok(())
+}
+
 /// Declares one test per scenario, on the application that `app` builds.
 #[macro_export]
 macro_rules! scenario_tests {
@@ -880,6 +1029,7 @@ macro_rules! scenario_tests {
             order_by_power_joins_orders_by_a_related_column,
             order_by_left_power_joins_keeps_models_without_related_rows,
             order_by_power_joins_aggregates,
+            ulid_keys_join,
         );
     };
     ($attributes:tt app = $app:path; $($scenario:ident),+ $(,)?) => {
