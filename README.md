@@ -23,22 +23,35 @@ Post::query().order_by_power_joins_count(join::comments(), Comment::id, Directio
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
-laravel-power-joins = "0.3"
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
+laravel-power-joins = "0.4"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.4.x application. An application still on laravel-rust 0.3 uses
-`laravel-power-joins = "0.2"` (0.2.1). The crate's `database-sqlite` (default),
-`database-postgres` and `database-mysql` features only matter when it is built on its own; an
-application already picks its driver on its own `laravel` dependency.
+Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.5.x application. An application still on laravel-rust 0.4 uses
+`laravel-power-joins = "0.3"`, and one on laravel-rust 0.3 uses `"0.2"` (0.2.1). The crate's
+`database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
+is built on its own; an application already picks its driver on its own `laravel` dependency.
+
+### Upgrading from laravel-rust 0.4
+
+The crate's API didn't change. Two things that laravel-rust 0.5 changed reach the joins:
+
+- **Lost connections.** laravel-rust 0.5 runs a statement again, once, when its connection drops,
+  except cursors and statements inside a transaction. Repeating a read changes nothing. A joined
+  query can also write (`update`, `increment`, `delete`), and if the server had already run it, an
+  `increment` through a join is added twice. Run it inside `db::transaction`, where it fails
+  instead.
+- **Texts in vector searches.** A join condition takes a text in `cosine_distance` with
+  laravel-rust's `ai` feature, and so does `similar_to` on the joined query: see
+  [Vector searches](#vector-searches).
 
 ### Upgrading from laravel-rust 0.3
 
-The crate's API didn't change. laravel-rust 0.4 binds and stores a `laravel::str::Ulid` in
-lowercase, where 0.3 stored it in uppercase. Joins compare key columns with each other, so keys
+laravel-rust 0.4 and later bind and store a `laravel::str::Ulid` in lowercase, where 0.3 stored
+it in uppercase. Joins compare key columns with each other, so keys
 stored in one case still join, but on PostgreSQL and SQLite, which compare text by case, a
-lowercase foreign key written by 0.4 doesn't join an uppercase key stored by 0.3, and a `Ulid`
+lowercase foreign key written since 0.4 doesn't join an uppercase key stored by 0.3, and a `Ulid`
 in a join condition (`on`, `constrain`) doesn't match it. Lowercase the stored keys and the
 columns that reference them, as
 [laravel-rust's upgrade guide](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
@@ -46,7 +59,7 @@ describes. MySQL's default collations ignore case, so rows there still join.
 
 ## Describing the relations
 
-The PHP package reads the keys of the relations a model already declares. laravel-rust 0.4 keeps
+The PHP package reads the keys of the relations a model already declares. laravel-rust keeps
 the keys of a `#[model]` relation private (see [What laravel-rust is missing](#what-laravel-rust-is-missing)),
 so a join describes each relation once more, with the functions that mirror the relation
 attributes, from the models' typed columns. The compiler checks that each column belongs to the
@@ -176,6 +189,24 @@ as in the PHP package. Another relation over the same table, such as `approved_c
 Existence queries (`power_join_has` and the rest) always add their own joins, as `powerJoinHas`
 does.
 
+### Vector searches
+
+On the databases whose vectors laravel-rust supports, a join condition compares embeddings, given
+as numbers or, with laravel-rust's `ai` feature, as a text that it embeds when the query runs:
+
+```rust,ignore
+let about_wine = || join::chapters().on(|join| {
+    let embedding = join.qualify(Chapter::embedding);
+    join.filter(embedding.cosine_distance("Napa Valley wineries").le(0.4))
+});
+Post::query().join_relationship(about_wine());
+```
+
+A join with a text is never taken for one the query already holds, because laravel-rust doesn't
+show the text before the query runs. Joining `about_wine()` twice, or ordering by it after joining
+it, fails as a duplicate table: give one an alias, or order by the joined column with `order_by`. A
+join with an embedding given as numbers is still joined once.
+
 ## Querying relationship existence with joins
 
 ```rust,ignore
@@ -231,7 +262,8 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
   joins again.
   Bound values count as the same only when they are: two values of different types that a driver
   happens to send alike, such as a decimal `1` and an integer `1`, count as different, so the
-  join is added again and fails as a duplicate.
+  join is added again and fails as a duplicate. So is a join with a text that laravel-rust hasn't
+  embedded yet, for which `to_sql` shows an empty string whatever the text.
 
 ## Compared with eloquent-power-joins (PHP)
 
@@ -251,8 +283,8 @@ Post::query().order_by_left_power_joins_sum(join::comments(), Comment::votes, Di
 | Relation's own `where` clauses applied to the join | ✓ | ✓ `.constrain(..)` |
 | `disableExtraConditions` | ✓ | ✓ `.without_extra_conditions()` |
 | Model scopes inside joins | ✓ `$join->published()` | ✓ `join.scope(published)` with a scope generic over `Filterable` |
-| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.4 has no global scopes) |
-| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.4 has no soft deletes) |
+| Global scopes (`$join->withGlobalScopes()`) | ✓ | — (laravel-rust 0.5 has no global scopes) |
+| Soft deletes | ✓ (`SoftDeletes` trait) | ✓ `.soft_deletes()` on the relation (laravel-rust 0.5 has no soft deletes) |
 | `withTrashed`, `onlyTrashed` inside joins | ✓ | ✓ `JoinClause::with_trashed`, `JoinClause::only_trashed` |
 | Join type inside the callback (`$join->left()`) | ✓ | ✓ `left`, `right`, `inner` |
 | Skip a relation already joined | ✓ (by relation name) | ✓ (same whole join condition and alias, read from the compiled SQL; existence queries never skip) |
@@ -281,8 +313,9 @@ package does, instead of describing them again:
   the morph type, would replace this crate's relation functions.
 - **Reading a query's joins.** `BuilderInternals` (`filters`) is public in `laravel-rust-database`
   but not exported by `laravel`, and has no `joins`. The crate tells whether a query already
-  holds a join from `Builder::to_sql` instead.
-- **Soft deletes and global scopes.** laravel-rust 0.4 has neither, so the relation marks its model
+  holds a join from `Builder::to_sql` instead, whose `Sql` doesn't show the texts that wait for
+  their embedding.
+- **Soft deletes and global scopes.** laravel-rust 0.5 has neither, so the relation marks its model
   as soft-deleting, and scopes are functions over `Filterable`.
 
 ## Development
@@ -290,5 +323,6 @@ package does, instead of describing them again:
 `scripts/check` runs every check a change must pass: formatting, clippy with `-D warnings` (with
 each driver), the unit and integration tests (in-memory SQLite), doctests, docs and
 `cargo publish --dry-run`. The PostgreSQL and MySQL tests are ignored unless a server is given, as
-`tests/postgres.rs` and `tests/mysql.rs` describe. See [`AGENTS.md`](AGENTS.md) for the
+`tests/postgres.rs` and `tests/mysql.rs` describe. PostgreSQL needs the pgvector extension, for the
+vector searches. See [`AGENTS.md`](AGENTS.md) for the
 conventions.

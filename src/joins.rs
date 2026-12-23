@@ -125,7 +125,9 @@ pub trait PowerJoins<M: Model>: Sized {
     /// A table that the query already joins with the same condition (keys, morph type, relation
     /// conditions, callbacks and soft deletes), under the same alias, isn't joined again, as the
     /// PHP package skips a relation it already joined. The joins and orderings skip it; another
-    /// relation over the same table needs an alias, or the duplicate join fails.
+    /// relation over the same table needs an alias, or the duplicate join fails. So does a
+    /// condition with a text that laravel-rust embeds when the query runs
+    /// (`cosine_distance("..")`): it can't be compared before, so it is always joined again.
     #[must_use]
     fn join_relationship<N, S>(self, relation: PowerRelation<M, N, S>) -> Self;
 

@@ -131,6 +131,10 @@ pub(crate) fn unique_alias() -> String {
 /// not joined, so the caller joins again: a duplicate join fails loudly, where a wrong skip would
 /// return wrong rows.
 ///
+/// So does a join with a text that laravel-rust embeds when the query runs, given to
+/// `cosine_distance` or `db::vector`: until then the framework binds an empty string for any text
+/// and exposes the text nowhere, so two joins with different texts compile to the same statement.
+///
 /// Compiling resolves the query's connection, which panics outside the application, so a query
 /// built outside it, such as in a static, counts as not joined too.
 pub(crate) fn already_joined<M>(query: &Builder<M>, source: &str, on: &Condition) -> bool {
@@ -173,6 +177,9 @@ pub(crate) fn already_joined<M>(query: &Builder<M>, source: &str, on: &Condition
     let Some(values) = after.bindings().get(first..first + count) else {
         return false;
     };
+    if awaits_embedding(join, values) {
+        return false;
+    }
     let others = after.bindings()[..first]
         .iter()
         .chain(&after.bindings()[first + count..]);
@@ -183,6 +190,20 @@ pub(crate) fn already_joined<M>(query: &Builder<M>, source: &str, on: &Condition
             .zip(others)
             .all(|(left, right)| same_value(left, right))
         && holds(&before_lexed, before.bindings(), join, values, added_at)
+}
+
+/// Whether `join`, bound to `values`, holds a text that laravel-rust embeds when the query runs:
+/// an empty string bound where a vector goes, as PostgreSQL's `?::vector` or MariaDB's
+/// `vec_fromtext(?)`. An embedding given as numbers is bound there as text such as `[0.1,0.2]`.
+///
+/// `join` is a part of a readable [`Lexed`] text, and an empty string is never a vector, so a join
+/// this takes for one by mistake is only joined again.
+fn awaits_embedding(join: &str, values: &[Value<'static>]) -> bool {
+    let vectors = join.contains("?::vector") || join.contains("vec_fromtext(?)");
+    vectors
+        && values
+            .iter()
+            .any(|value| matches!(value, Value::Text(Some(text)) if text.is_empty()))
 }
 
 /// Whether the statement `lexed`, bound to `bindings`, holds the join `join` bound to `values`
@@ -529,6 +550,23 @@ mod tests {
             &[Value::Double(Some(2.0))]
         ));
         assert!(!same(&[Value::Double(Some(1.0))], &[]));
+    }
+
+    #[test]
+    fn a_text_without_its_embedding_is_told_from_an_embedding() {
+        let text = |text: &str| Value::Text(Some(text.to_owned().into()));
+        for join in [
+            "join b on b.a_id = a.id and (b.embedding <=> ?::vector) <= ?",
+            "join b on b.a_id = a.id and vec_distance_cosine(b.embedding, vec_fromtext(?)) <= ?",
+        ] {
+            let distance = Value::Double(Some(0.1));
+            assert!(awaits_embedding(join, &[text(""), distance.clone()]));
+            assert!(!awaits_embedding(join, &[text("[0.1,0.2]"), distance]));
+        }
+        assert!(!awaits_embedding(
+            "join b on b.a_id = a.id and b.title <> ?",
+            &[text("")]
+        ));
     }
 
     #[test]

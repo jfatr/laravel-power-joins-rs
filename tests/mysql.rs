@@ -14,16 +14,25 @@ mod common;
 
 use laravel::Application;
 
+fn url() -> String {
+    std::env::var("POWER_JOINS_TEST_MYSQL_URL")
+        .expect("set POWER_JOINS_TEST_MYSQL_URL to run the MySQL tests")
+}
+
 fn mysql() -> Application {
-    let url = std::env::var("POWER_JOINS_TEST_MYSQL_URL")
-        .expect("set POWER_JOINS_TEST_MYSQL_URL to run the MySQL tests");
-    common::app("mysql", &url)
+    common::app("mysql", &url())
 }
 
 scenario_tests!(
     #[ignore = "needs POWER_JOINS_TEST_MYSQL_URL"]
     app = mysql
 );
+
+#[laravel::test(app = common::lost_connection::app)]
+#[ignore = "needs POWER_JOINS_TEST_MYSQL_URL"]
+async fn joins_survive_a_lost_connection() -> laravel::Result<()> {
+    common::lost_connection::joined_queries(&url()).await
+}
 
 /// Join text inside a MySQL `#` comment isn't a join: the relation is still joined.
 #[laravel::test(app = mysql)]
