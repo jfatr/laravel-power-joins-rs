@@ -7,7 +7,8 @@
 #![allow(dead_code)]
 
 use laravel::Application;
-use laravel::db::{self, Builder, Direction, Values};
+use laravel::ai;
+use laravel::db::{self, Builder, Condition, Direction, Expr, Values, Vector};
 use laravel::model::{Model, model};
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
@@ -15,6 +16,8 @@ use laravel_power_joins::{
     Filterable, Intermediate, JoinClause, PowerJoins, PowerRelation, belongs_to, belongs_to_many,
     has_many, has_many_through, has_one, morph_many, morph_to, morph_to_many, morphed_by_many,
 };
+
+pub mod lost_connection;
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
@@ -80,7 +83,7 @@ pub struct Image {
     pub url: String,
 }
 
-/// A team keyed by a ULID, which laravel-rust 0.4 binds and stores in lowercase.
+/// A team keyed by a ULID, which laravel-rust binds and stores in lowercase.
 #[model]
 pub struct Team {
     pub id: Ulid,
@@ -92,6 +95,15 @@ pub struct Member {
     pub id: Ulid,
     pub team_id: Ulid,
     pub name: String,
+}
+
+/// A chapter of a post, with the embedding of its text. Only [`embedded_chapters`] creates its
+/// table, on PostgreSQL.
+#[model]
+pub struct Chapter {
+    pub id: i64,
+    pub post_id: i64,
+    pub embedding: Vector,
 }
 
 /// The joins of the models' relations, as the PHP test models declare them.
@@ -130,6 +142,10 @@ pub mod join {
         })
     }
 
+    pub fn comment_post() -> PowerRelation<Comment, Post> {
+        belongs_to(Comment::post_id)
+    }
+
     pub fn tags() -> PowerRelation<Post, Tag, Intermediate> {
         belongs_to_many("post_tag", "post_id", "tag_id")
     }
@@ -160,6 +176,14 @@ pub mod join {
 
     pub fn tagged_posts() -> PowerRelation<Tag, Post, Intermediate> {
         morphed_by_many("taggables", "taggable", "tag_id")
+    }
+
+    pub fn chapters() -> PowerRelation<Post, Chapter> {
+        has_many(Chapter::post_id)
+    }
+
+    pub fn chapter_post() -> PowerRelation<Chapter, Post> {
+        belongs_to(Chapter::post_id)
     }
 
     pub fn members() -> PowerRelation<Team, Member> {
@@ -214,7 +238,7 @@ pub async fn seed() -> laravel::Result<()> {
     seed_ulids().await
 }
 
-/// The ULID of team Red, bound by laravel-rust 0.4 in lowercase.
+/// The ULID of team Red, bound by laravel-rust in lowercase.
 pub const RED: &str = "01JFA000000000000000000RED";
 /// The ULID of team Old, stored in uppercase as laravel-rust 0.3 stored ULIDs.
 pub const OLD: &str = "01JFA0000000000000000000FF";
@@ -947,9 +971,9 @@ pub async fn order_by_power_joins_aggregates() -> laravel::Result<()> {
 
 // --- ULID keys --------------------------------------------------------------------------------
 
-/// laravel-rust 0.4 binds a `Ulid` in lowercase. Joins compare key columns, so keys written in
+/// laravel-rust binds a `Ulid` in lowercase since 0.4. Joins compare key columns, so keys written in
 /// one case join, uppercase keys stored by 0.3 included, and a `Ulid` in a join condition matches
-/// lowercase keys. A lowercase foreign key written by 0.4 to an uppercase key stored by 0.3, or a
+/// lowercase keys. A lowercase foreign key written since 0.4 to an uppercase key stored by 0.3, or a
 /// `Ulid` compared with that key, only matches where text comparisons ignore case (MySQL's default
 /// collations): the README's upgrade notes say to lowercase stored keys.
 ///
@@ -998,6 +1022,275 @@ pub async fn ulid_keys_join() -> laravel::Result<()> {
     Ok(())
 }
 
+// --- laravel-rust 0.5 --------------------------------------------------------------------------
+
+/// laravel-rust updates and deletes through a joined model query by the keys it selects, so a
+/// model that a join repeats is written once.
+pub async fn writes_through_joins_change_the_matching_rows() -> laravel::Result<()> {
+    let of = |name: &'static str| {
+        join::comment_post().then(join::user().on(move |join| {
+            let column = join.qualify(User::name);
+            join.filter(column.eq(name))
+        }))
+    };
+
+    // Ann has two posts, so the join repeats her.
+    let query = User::query()
+        .join_relationship(join::posts())
+        .filter(User::name.eq("Ann"));
+    assert_eq!(
+        query
+            .update_values(Values::new().set("name", "Zoe"))
+            .await?,
+        1
+    );
+    let renamed = User::query().filter(User::name.eq("Zoe"));
+    assert_eq!(sorted_ids(renamed).await?, [1]);
+
+    let query = Comment::query().join_relationship(of("Zoe"));
+    assert_eq!(query.increment(Comment::votes, 10).await?, 3);
+    let query = Comment::query().order_by(Comment::id).get().await?;
+    let votes: Vec<i64> = query.iter().map(|comment| comment.votes).collect();
+    assert_eq!(votes, [13, 15, 20, 1, 7]);
+
+    let query = Comment::query().join_relationship(of("Bob"));
+    assert_eq!(query.delete().await?, 1);
+    assert_eq!(sorted_ids(Comment::query()).await?, [1, 2, 3, 5]);
+    Ok(())
+}
+
+const WINE: &str = "Napa Valley wineries";
+const RUST: &str = "Rust web framework";
+const DIMENSIONS: usize = 8;
+
+/// The embedding of `text`, as the fake of [`embedded_chapters`] gives it.
+fn embedding(text: &str) -> Vector {
+    Vector::from(ai::fake_embedding_for(text, DIMENSIONS).to_vec())
+}
+
+/// The `chapters` table with pgvector, and the fake that embeds the texts of the searches:
+/// chapters 1 and 3, of posts 1 and 3, are about wine; 2, 4 and 5, of posts 2, 4 and 1, about
+/// Rust.
+async fn embedded_chapters() -> laravel::Result<ai::EmbeddingsFake> {
+    let connection = db::default_connection()?;
+    for sql in [
+        "create extension if not exists vector",
+        "create table chapters (id bigint primary key, post_id bigint not null, \
+         embedding vector(8) not null)",
+    ] {
+        connection.query(sql).unprepared().await?;
+    }
+    let chapters = [
+        (1, 1, WINE),
+        (2, 2, RUST),
+        (3, 3, WINE),
+        (4, 4, RUST),
+        (5, 1, RUST),
+    ];
+    insert(
+        "chapters",
+        chapters
+            .into_iter()
+            .map(|(id, post, text)| {
+                Values::new()
+                    .set("id", id)
+                    .set("post_id", post)
+                    .set("embedding", db::vector(embedding(text)))
+            })
+            .collect(),
+    )
+    .await?;
+    Ok(ai::fake_embeddings().reply_with(|request| {
+        request
+            .texts()
+            .into_iter()
+            .map(|text| ai::fake_embedding_for(text, DIMENSIONS))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// Whether the chapter's embedding `column` is about `text`.
+fn about(column: Expr, text: &str) -> Condition {
+    column.cosine_distance(text).le(0.1)
+}
+
+/// The chapters of a post about `text`, a condition of the join.
+fn chapters_about(text: &'static str) -> PowerRelation<Post, Chapter> {
+    join::chapters().on(move |join| {
+        let embedding = join.qualify(Chapter::embedding);
+        join.filter(about(embedding, text))
+    })
+}
+
+fn has_vectors() -> laravel::Result<bool> {
+    Ok(db::default_connection()?.driver() == db::Driver::Postgres)
+}
+
+/// laravel-rust 0.5 keeps a text given to `similar_to` or `cosine_distance` out of the SQL and
+/// its bindings until the query runs. It must reach the database from a join's condition and
+/// next to one, in its place among the other bindings. Only PostgreSQL has vectors here.
+pub async fn searches_by_text() -> laravel::Result<()> {
+    if !has_vectors()? {
+        return Ok(());
+    }
+    let fake = embedded_chapters().await?;
+    let none: [i64; 0] = [];
+
+    for (text, joined, published_authors, without) in [
+        (WINE, vec![1, 2], vec![1, 2], vec![3, 4]),
+        (RUST, vec![1, 1, 3], vec![1, 3], vec![2, 4]),
+    ] {
+        let path = || join::posts().then(chapters_about(text));
+        // In the last join of a path, with bindings before and after it.
+        let nested = join::posts()
+            .on(|join| {
+                let title = join.qualify(Post::title);
+                join.filter(title.ne("Ghost"))
+            })
+            .then(chapters_about(text));
+        let query = User::query()
+            .filter(User::id.lt(100))
+            .join_relationship(nested)
+            .filter(User::name.ne("Nobody"));
+        assert_eq!(sorted_ids(query).await?, joined, "nested: {text}");
+
+        // In a scope, under an alias, before another bound condition of the same join.
+        let scoped = join::posts().on(|join| join.scope(published)).then(
+            chapters_about(text).alias("c").on(|join| {
+                let id = join.qualify(Chapter::id);
+                join.filter(id.gt(0))
+            }),
+        );
+        let query = User::query().join_relationship(scoped);
+        assert_eq!(sorted_ids(query).await?, published_authors, "alias: {text}");
+
+        // In a relation's own condition.
+        let constrained = join::chapters().constrain(move |join| {
+            let embedding = join.qualify(Chapter::embedding);
+            join.filter(about(embedding, text))
+        });
+        let query = User::query().join_relationship(join::posts().then(constrained));
+        assert_eq!(sorted_ids(query).await?, joined, "constrain: {text}");
+
+        // In existence queries, before the `having` binding.
+        let query = User::query().power_join_has(path());
+        let mut having = joined.clone();
+        having.dedup();
+        assert_eq!(sorted_ids(query).await?, having, "has: {text}");
+        let query =
+            User::query().power_join_where_has(join::posts().then(join::chapters()), move |join| {
+                let embedding = join.qualify(Chapter::embedding);
+                join.filter(about(embedding, text))
+            });
+        assert_eq!(sorted_ids(query).await?, having, "where_has: {text}");
+        let query = User::query().power_join_doesnt_have(path());
+        assert_eq!(sorted_ids(query).await?, without, "doesnt_have: {text}");
+        let query = User::query().power_join_has_count(path(), |count| count.ge(2));
+        let twice: &[i64] = if text == RUST { &[1] } else { &none };
+        assert_eq!(sorted_ids(query).await?, twice, "has_count: {text}");
+
+        // In the joins of an ordering by an aggregate.
+        let query = User::query()
+            .order_by_power_joins_count(path(), Chapter::id, Direction::Desc)
+            .order_by(User::id);
+        assert_eq!(ids(query).await?, having, "count: {text}");
+
+        // In the query's own filter and ordering, after a join with bindings.
+        let titled = join::chapter_post().on(|join| {
+            let title = join.qualify(Post::title);
+            join.filter(title.ne("Deleted"))
+        });
+        let query = Chapter::query()
+            .join_relationship(titled)
+            .similar_to(Chapter::embedding, text, 0.9)
+            .order_by(Chapter::id);
+        let chapters: &[i64] = if text == RUST { &[2, 5] } else { &[1, 3] };
+        assert_eq!(ids(query).await?, chapters, "similar_to: {text}");
+    }
+
+    // Two texts in one query, each in its place: one in the join, the other in the ordering.
+    let query = Post::query()
+        .join_relationship(join::chapters().on(|join| {
+            let embedding = join.qualify(Chapter::embedding);
+            join.filter(about(embedding.clone(), WINE) | about(embedding, RUST))
+        }))
+        .filter(Post::user_id.eq(1))
+        .order_by(db::col("chapters.embedding").cosine_distance(WINE))
+        .order_by(Post::id);
+    assert_eq!(ids(query).await?, [1, 1, 2]);
+
+    // In the subquery of an update, after the values it sets.
+    let query = Post::query().join_relationship(chapters_about(RUST));
+    let values = Values::new().set("title", "About Rust");
+    assert_eq!(query.update_values(values).await?, 3);
+    let updated = Post::query().filter(Post::title.eq("About Rust"));
+    assert_eq!(sorted_ids(updated).await?, [1, 2, 4]);
+
+    // Building joins, and comparing them, embeds nothing.
+    let unused = "Never searched";
+    let _ = Post::query()
+        .join_relationship(chapters_about(unused))
+        .join_relationship(chapters_about(unused).alias("other"));
+    fake.assert_generated(|request| request.contains(WINE));
+    fake.assert_not_generated(|request| request.contains(unused));
+    Ok(())
+}
+
+/// A text leaves the same SQL and the same empty binding as any other text until the query runs,
+/// so joins with texts can't be told apart: they are joined again, which fails without an alias,
+/// instead of reading the rows of the first text as those of the second.
+pub async fn joins_with_texts_are_joined_again() -> laravel::Result<()> {
+    if !has_vectors()? {
+        return Ok(());
+    }
+    let _fake = embedded_chapters().await?;
+    let joins = |query: &Builder<Post>| -> laravel::Result<usize> {
+        Ok(query.to_sql()?.text().matches(" join ").count())
+    };
+
+    for (first, second) in [(WINE, RUST), (RUST, WINE), (WINE, WINE)] {
+        let query = Post::query()
+            .join_relationship(chapters_about(first))
+            .join_relationship(chapters_about(second));
+        assert_eq!(joins(&query)?, 2, "{first}, {second}");
+        assert!(ids(query).await.is_err(), "{first}, {second}");
+    }
+
+    // Under its own alias each join reads its own text: post 1 has a chapter about each.
+    let query = Post::query()
+        .join_relationship(chapters_about(WINE))
+        .join_relationship(chapters_about(RUST).alias("rust"));
+    assert_eq!(sorted_ids(query).await?, [1]);
+
+    // Joins without texts are still joined once, next to a join and a filter with them.
+    let query = Post::query()
+        .join_relationship(join::user())
+        .join_relationship(chapters_about(RUST))
+        .filter(about(db::col("chapters.embedding"), RUST))
+        .order_by_power_joins(join::user(), User::name, Direction::Desc)
+        .order_by(Post::id);
+    assert_eq!(joins(&query)?, 2);
+    assert_eq!(ids(query).await?, [4, 1, 2]);
+
+    // So is a join with an embedding, whose numbers are bound.
+    let embedded = |text: &'static str| {
+        join::chapters().on(move |join| {
+            let column = join.qualify(Chapter::embedding);
+            join.filter(column.cosine_distance(embedding(text)).le(0.1))
+        })
+    };
+    let query = Post::query()
+        .join_relationship(embedded(RUST))
+        .order_by_power_joins(embedded(RUST), Chapter::id, Direction::Desc);
+    assert_eq!(joins(&query)?, 1);
+    assert_eq!(ids(query).await?, [1, 4, 2]);
+    let query = Post::query()
+        .join_relationship(embedded(RUST))
+        .join_relationship(embedded(WINE));
+    assert_eq!(joins(&query)?, 2);
+    Ok(())
+}
+
 /// Declares one test per scenario, on the application that `app` builds.
 #[macro_export]
 macro_rules! scenario_tests {
@@ -1030,6 +1323,9 @@ macro_rules! scenario_tests {
             order_by_left_power_joins_keeps_models_without_related_rows,
             order_by_power_joins_aggregates,
             ulid_keys_join,
+            writes_through_joins_change_the_matching_rows,
+            searches_by_text,
+            joins_with_texts_are_joined_again,
         );
     };
     ($attributes:tt app = $app:path; $($scenario:ident),+ $(,)?) => {
